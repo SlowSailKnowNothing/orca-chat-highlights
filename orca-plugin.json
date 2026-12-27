@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 2,
+  "id": "chat-highlights",
+  "name": "Chat Highlights · 对话荧光笔",
+  "version": "1.0.0",
+  "description": "在侧栏划选本机聊天、收藏问答，导出 Markdown 或彩色 HTML。完整访问权限用于调用 macOS 版 Orca CLI。Highlight local chats and export your notes. Runs with full user access.",
+  "engines": { "orca": ">=1.4.322" },
+  "author": { "name": "SlowSailKnowNothing", "url": "https://github.com/SlowSailKnowNothing" },
+  "repository": "https://github.com/SlowSailKnowNothing/orca-chat-highlights",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "cover": {
+    "path": "media/cover.png",
+    "alt": "对话荧光笔 · Chat Highlights。黄色荧光笔划过两张对话卡片。"
+  },
+  "screenshots": [
+    {
+      "path": "media/chat.png",
+      "alt": "浅色面板中的合成观星对话，展示整条和局部高亮、收藏问答。",
+      "caption": "合成示例 · 选中一句，或点颜色标记整条消息。Synthetic chat with full and partial highlights."
+    },
+    {
+      "path": "media/saved.png",
+      "alt": "深色摘录视图，展示五条合成摘录的筛选工具、代码行、星标与问答。",
+      "caption": "合成示例 · 搜索、回看原文或导出所选结果。Synthetic examples in the saved collection."
+    }
+  ],
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "chat-highlights",
+        "title": "Chat Highlights · 对话荧光笔",
+        "icon": { "path": "M4 15L8 11L13 16L9 20H4Z M7 10L15 2L22 9L14 17Z M3 22H21" },
+        "entry": "src/index.html",
+        "ui": "html"
+      }
+    ]
+  },
+  "capabilities": [{ "kind": "storage:own" }]
+}
