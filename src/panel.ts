@@ -1,4 +1,4 @@
-import { bytes, clipBudget, validBot, validClip, uuid } from './protocol.ts'
+import { bytes, clipBudget, Problem, validBot, validClip, uuid } from './protocol.ts'
 import type { Chat, Clip, Color, Limit, Message, Part, Reply } from './protocol.ts'
 import { belongs, excerpt, extendsPage, paragraphs, question, runs, sameParts, search } from './model.ts'
 import { collection, describe, request } from './bridge.ts'
@@ -16,6 +16,9 @@ let view: 'chats' | 'saved' = 'chats'
 let clips: Clip[] = []
 let storageReady = false
 let writing = false
+let exporting = false
+let notifications = 0
+let synced = 0
 let refreshing = 0
 let pending: AbortController | undefined
 let timer = 0
@@ -29,7 +32,7 @@ let query = ''
 let tint: Color | null = null
 let stars = false
 let readError = ''
-let selected: { part: Part, card: HTMLElement } | undefined
+let selected: { part: Part, session: string } | undefined
 let visibleCount = 30
 let locating: Clip | undefined
 
@@ -87,10 +90,12 @@ function info() {
 
 async function reload() {
   const generation = ++refreshing
+  const started = notifications
   try {
     const loaded = await collection()
     if (generation !== refreshing) return
     clips = loaded
+    synced = started
     storageReady = true
   } catch (e) {
     if (generation !== refreshing) return
@@ -102,8 +107,8 @@ async function reload() {
 
 async function change(action: { op: 'put', clip: Clip, previous: string | null } |
   { op: 'remove', id: string, previous: string }, message: string, onDone?: () => void) {
-  if (writing || !storageReady) {
-    tell(t('请等待保存完成或重新加载摘录。', 'Wait for the save or reload the collection.'), true)
+  if (writing || exporting) {
+    tell(t('请等待当前操作完成。', 'Wait for the current action to finish.'), true)
     return
   }
   if (action.op === 'put' && !validClip(action.clip as unknown)) {
@@ -114,21 +119,32 @@ async function change(action: { op: 'put', clip: Clip, previous: string | null }
   writing = true
   ++refreshing
   const currentModal = dialog.firstElementChild
+  let failed = false
   try {
+    if (!storageReady) {
+      await reload()
+      if (!storageReady || currentModal !== dialog.firstElementChild) return
+    }
     await request(action)
     const id = action.op === 'put' ? action.clip.id : action.id
     clips = clips.filter(c => c.id !== id)
     if (action.op === 'put') clips.push(action.clip)
     clips.sort((a, b) => b.at - a.at)
-    if (dialog.open && dialog.firstElementChild === currentModal) dialog.close()
-    onDone?.()
+    if (currentModal && dialog.open && dialog.firstElementChild === currentModal) {
+      dialog.close()
+      onDone?.()
+    }
+    if (selected && action.op === 'put' && selected.session === action.clip.session &&
+        sameParts([selected.part], action.clip.parts)) clearSelection()
     draw(true)
     tell(message)
   } catch (e) {
     tell(describe(e), true)
-    void reload()
+    failed = true
   } finally {
     writing = false
+    // This write and other panels' writes can both notify before our reply.
+    if (failed || notifications !== synced) void reload()
   }
 }
 function put(c: Clip, after?: () => void) {
@@ -137,12 +153,15 @@ function put(c: Clip, after?: () => void) {
     tell(t('此摘录已更新，请重新打开。', 'This excerpt changed. Reopen it.'), true)
     return
   }
-  void change({ op: 'put', clip: { ...c, rev: crypto.randomUUID() }, previous: c.rev || null },
-    old || c.rev ? t('已更新', 'Updated') : t('已保存到摘录', 'Saved'), after)
+  const saved = c.session && c.session === chat?.session && (page?.limited || page?.shortened)
+    ? t('已保存，标记仅在本次读取中定位。', 'Saved. Marks apply to this read only.')
+    : t('已保存到摘录', 'Saved')
+  void change({ op: 'put', clip: { ...c, at: c.rev ? c.at : Date.now(), rev: crypto.randomUUID() }, previous: c.rev || null },
+    c.rev ? t('已更新', 'Updated') : saved, after)
 }
 function draft(parts: Part[], color: Color | null, star: boolean, context?: Chat): Clip {
   return {
-    id: crypto.randomUUID(), rev: '', at: Date.now(), parts, color, star,
+    id: crypto.randomUUID(), rev: '', at: 0, parts, color, star,
     session: context?.session ?? null, note: '',
     source: context ? [titleOf(context), context.group].filter(Boolean).join(' · ') : ''
   }
@@ -196,6 +215,7 @@ function edit(c: Clip, paste = false) {
   note.value = c.note
   note.maxLength = 2000
   note.placeholder = t('写下想法…', 'Optional thoughts…')
+  const current = () => ({ ...c, color, star, source: source.value.trim(), note: note.value })
   function save() {
     if (paste && !raw.value.trim()) {
       tell(t('请先粘贴文字。', 'Paste some text first.'), true)
@@ -203,7 +223,7 @@ function edit(c: Clip, paste = false) {
       return
     }
     const parts = paste ? [{ role: 'text' as const, anchor: null, start: 0, text: raw.value }] : c.parts
-    put({ ...c, color, star, source: source.value.trim(), note: note.value, parts }, paste ? () => {
+    put({ ...current(), parts }, paste ? () => {
       view = 'saved'
       query = ''
       tint = null
@@ -212,10 +232,16 @@ function edit(c: Clip, paste = false) {
     } : undefined)
   }
   const foot = row()
+  const formats = el('div', 'form')
+  formats.hidden = true
   if (c.rev) foot.append(button(removeText, () => remove(c), 'trash', 'danger'),
-    button(exportText, () => offerExport([c]), 'export'))
+    button(exportText, () => {
+      if (!formats.childElementCount) offerExport([c], { formats, current })
+      formats.hidden = !formats.hidden
+      if (!formats.hidden) formats.scrollIntoView({ block: 'nearest' })
+    }, 'export'))
   foot.append(grow(), button(cancelText, () => dialog.close()), button(saveText, save, undefined, 'primary'))
-  body.append(options, field(sourceText, source), field(noteText, note), foot)
+  body.append(options, field(sourceText, source), field(noteText, note), foot, formats)
   if (paste) raw.focus()
   else note.focus({ preventScroll: true })
 }
@@ -223,24 +249,64 @@ function paste() {
   edit(draft([], 'lemon', false), true)
 }
 
-function offerExport(items: Clip[]) {
-  const body = modal(t('导出摘录', 'Export excerpts'))
-  body.append(small(t('将保存 ' + items.length + ' 条摘录，包含来源、摘录时间和备注。', 'Save ' + items.length + ' excerpt(s) with sources, saved dates and notes.')))
+function offerExport(items: Clip[], choice?: 'filtered' | { formats: HTMLElement, current: () => Clip }) {
+  const editor = choice && choice !== 'filtered' ? choice : undefined
+  const body = editor?.formats ?? modal(t('导出摘录', 'Export excerpts'))
+  body.append(small(editor
+    ? t('导出当前草稿，保留编辑框里的修改，不会改写已保存的摘录。', 'Export this draft without changing the saved excerpt. Your edits stay here.')
+    : t('将保存 ' + items.length + ' 条摘录，包含来源、摘录时间和备注。', 'Save ' + items.length + ' excerpt(s) with sources, saved dates and notes.')))
   if (!orca.files?.saveAs) {
     body.append(small(t('请在 Orca 桌面版的隔离面板中导出。', 'Export requires an isolated Orca desktop panel.')))
     return
   }
   async function save(web: boolean) {
+    if (exporting || writing) {
+      tell(t('请等待当前操作完成。', 'Wait for the current action to finish.'), true)
+      return
+    }
+    exporting = true
+    const before = notifications
+    const draft = editor?.current()
+    let verified = false
     try {
+      const latest = await collection(true)
+      if (!dialog.open || !dialog.contains(body) || body.hidden) return
+      const candidates = choice === 'filtered' ? search(latest, query, tint ?? '', stars) : latest
+      const byId = new Map(candidates.map(c => [c.id, c]))
+      // The user's original selection is an upper bound. Never add later matches.
+      const checked = items.map(c => {
+        const found = byId.get(c.id)
+        if (!found || found.rev !== c.rev || found.source !== c.source || found.note !== c.note ||
+            found.color !== c.color || found.star !== c.star || found.session !== c.session ||
+            found.at !== c.at || !sameParts(found.parts, c.parts)) throw new Problem('conflict')
+        return found
+      })
+      if (before !== notifications || !checked.length || (editor &&
+        JSON.stringify(draft) !== JSON.stringify(editor.current()))) throw new Problem('conflict')
+      if (draft && !validClip(draft)) throw new Problem('invalid')
+      const output = draft ? [draft] : checked
+      verified = true
+      // Do not wait on another async operation between verification and saveAs.
       const result = await orca.files!.saveAs({
         suggestedName: 'chat-highlights-' + date(Date.now()).slice(0, 10) + (web ? '.html' : '.md'),
         mimeType: web ? 'text/html' : 'text/markdown',
-        data: web ? html(items, zh) : markdown(items, zh)
+        data: web ? html(output, zh) : markdown(output, zh)
       })
-      if (dialog.contains(body)) dialog.close()
+      if (editor) body.hidden = true
+      else if (dialog.contains(body)) dialog.close()
+      if (notifications === before) {
+        ++refreshing
+        synced = before
+        clips = latest
+        storageReady = true
+        draw(true)
+      }
       tell(result.status === 'saved' ? t('已导出', 'Exported') : t('已取消导出', 'Export cancelled'))
-    } catch {
-      tell(t('导出失败，请检查桌面版保存权限后重试。', 'Export failed. Check desktop save access and retry.'), true)
+    } catch (e) {
+      if (!verified) void reload()
+      tell(verified ? t('导出失败，请检查桌面版保存权限后重试。', 'Export failed. Check desktop save access and retry.') : describe(e), true)
+    } finally {
+      exporting = false
     }
   }
   body.append(button('Markdown  ·  .md', () => void save(false), 'text', 'outline', true),
@@ -305,6 +371,7 @@ async function read(c: Chat, limit: Limit) {
     const next = await request({ op: 'read', ticket: c.ticket, limit }, controller.signal)
     if (controller !== pending) return
     if (oldPage && !extendsPage(oldPage.messages, next.messages)) {
+      page = undefined
       readError = t('会话已变化，请刷新列表后重新打开。', 'Chat changed. Refresh the list and reopen it.')
     } else {
       page = next
@@ -317,6 +384,7 @@ async function read(c: Chat, limit: Limit) {
       pending = undefined
       draw()
       if (locating && locateLoaded(locating)) return
+      if (readError || locating || main.querySelector('.unmatched, .lost-scope')) return
       if (page && oldPage && top !== undefined) {
         const first = main.querySelectorAll('article')[page.messages.length - oldPage.messages.length]
         if (first) main.scrollTop += first.getBoundingClientRect().top - top
@@ -407,15 +475,12 @@ function showList() {
   main.append(rows)
   filter()
 }
-function partOf(m: Message) {
-  return selected?.part.anchor === m.anchor ? selected.part : excerpt(m)!
-}
 function roleBadge(role: Part['role']) {
   const badge = el('span', 'role ' + role)
   badge.append(icon(role), roleName(role, zh))
   return badge
 }
-function pickLine(m: Message, body: HTMLElement) {
+function pickLine(m: Message) {
   const area = modal(t('选择一段，再点颜色', 'Choose a line, then a color'))
   const lines = paragraphs(m.text)
   let index = 0
@@ -425,11 +490,16 @@ function pickLine(m: Message, body: HTMLElement) {
     for (const [from, to] of lines.slice(index, index + 60)) {
       const line = el('button', 'line', m.text.slice(from, to))
       line.onclick = () => {
+        const target = main.querySelector<HTMLElement>('article[data-anchor="' + m.anchor + '"] .message')
+        if (!target) {
+          tell(t('消息已变化，请重新选择。', 'Message changed. Select again.'), true)
+          return
+        }
         dialog.close()
-        const toolbar = body.parentElement!.querySelector<HTMLElement>('.toolbar')!
+        const toolbar = target.parentElement!.querySelector<HTMLElement>('.toolbar')!
         toolbar.scrollIntoView({ block: 'nearest' })
         toolbar.querySelector<HTMLButtonElement>('.swatch')?.focus({ preventScroll: true })
-        selectText(body, from, to)
+        selectText(target, from, to)
         updateSelection()
       }
       area.append(line)
@@ -440,27 +510,49 @@ function pickLine(m: Message, body: HTMLElement) {
   fill()
 }
 
-function updateSelection() {
-  if (dialog.open) return
-  if (selected) {
-    selected.card.classList.remove('selected')
-    selected = undefined
+// DOM ranges disappear on blur or re-render. Keep the exact, session-bound part
+// until it is saved or explicitly dismissed. Never infer "whole" from a lost range.
+function showSelection(native = false) {
+  const old = main.querySelector<HTMLElement>('article.selected')
+  const part = selected && selected.session === chat?.session ? selected.part : undefined
+  const card = part && main.querySelector<HTMLElement>('article[data-anchor="' + part.anchor + '"]')
+  if (old && old !== card) {
+    old.classList.remove('selected')
+    old.querySelector('.selection-preview')!.textContent = ''
   }
+  if (card && part) {
+    card.classList.add('selected')
+    card.querySelector('.selection-preview')!.textContent = native ? '' : part.text
+  }
+}
+function clearSelection() {
+  selected = undefined
+  getSelection()?.removeAllRanges()
+  main.querySelector('.lost-scope')?.remove()
+  showSelection()
+}
+function updateSelection() {
+  if (dialog.open || !chat || !page || view !== 'chats') return
   const sel = getSelection()
-  if (!sel || sel.isCollapsed || !page || view !== 'chats') return
+  if (!sel || sel.isCollapsed) return showSelection()
   const card = sel.anchorNode?.parentElement?.closest<HTMLElement>('article[data-index]')
-  if (!card) return
+  if (!card || !main.contains(card)) return
   const body = card.querySelector<HTMLElement>('.message')!
   const m = page.messages[Number(card.dataset.index)]
+  if (!m || m.anchor !== card.dataset.anchor) return
   const part = fromSelection(body, m)
   if (!part) return
-  selected = { part, card }
-  card.classList.add('selected')
+  selected = { part, session: chat.session }
+  main.querySelector('.lost-scope')?.remove()
+  showSelection(true)
+  return card
 }
 document.addEventListener('selectionchange', updateSelection)
+document.addEventListener('pointerup', updateSelection)
+window.addEventListener('blur', () => showSelection())
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && !dialog.open) {
-    if (!getSelection()?.isCollapsed) getSelection()?.removeAllRanges()
+    if (selected || !getSelection()?.isCollapsed) clearSelection()
     else if (pending) cancelRead()
   }
 })
@@ -468,6 +560,7 @@ document.addEventListener('keydown', e => {
 function messageCard(c: Chat, m: Message, index: number, matched: Clip[]) {
   const card = el('article', 'card ' + m.role)
   card.dataset.index = String(index)
+  card.dataset.anchor = m.anchor
   const message = el('div', 'message')
   message.tabIndex = 0
   message.dir = 'auto'
@@ -492,16 +585,21 @@ function messageCard(c: Chat, m: Message, index: number, matched: Clip[]) {
   }
   const find = (parts: Part[]) => matched.find(x => sameParts(x.parts, parts))
   const full = find([excerpt(m)!])
-  function annotate(color: Color | null) {
+  function scope() {
+    if (!card.isConnected || chat?.ticket !== c.ticket || view !== 'chats') return
     const selection = getSelection()
-    if (selection && !selection.isCollapsed) {
-      updateSelection()
-      if (!selected || selected.card !== card) {
-        tell(t('请在同一条消息里划选，或先取消选区。', 'Select within one message, or clear your selection.'), true)
-        return
-      }
+    if (selection && !selection.isCollapsed && updateSelection() !== card) {
+      tell(t('请在同一条消息里划选，或先取消选区。', 'Select within one message, or clear your selection.'), true)
+      return
     }
-    const parts = [partOf(m)]
+    if (!selected || selected.session !== c.session) return [excerpt(m)!]
+    const p = selected.part
+    if (p.anchor === m.anchor && p.role === m.role && p.text === m.text.slice(p.start, p.start + p.text.length)) return [p]
+    tell(t('请先取消原选区，或在当前消息内重新划选。', 'Clear the previous selection or select in this message.'), true)
+  }
+  function annotate(color: Color | null) {
+    const parts = scope()
+    if (!parts) return
     const old = find(parts)
     if (!old) put(draft(parts, color, !color, c))
     else if (!color) put({ ...old, star: !old.star })
@@ -510,15 +608,23 @@ function messageCard(c: Chat, m: Message, index: number, matched: Clip[]) {
   const choices = palette(full?.color ?? null, color => annotate(color))
   const star = starButton(!!full?.star, () => annotate(null))
   const detail = button(t('添加备注或编辑', 'Add note or edit'), () => {
-    const parts = [partOf(m)]
-    edit(find(parts) ?? draft(parts, 'lemon', false, c))
+    const parts = scope()
+    if (parts) edit(find(parts) ?? draft(parts, 'lemon', false, c))
   }, 'note')
   detail.onmousedown = e => e.preventDefault()
-  const hint = el('span', 'selection-hint', t('选区', 'Selection'))
+  const hint = button(t('取消选区', 'Clear selection'), clearSelection, undefined, 'selection-hint compact', false)
+  hint.classList.remove('square')
+  hint.append(t('选区 ×', 'Part ×'))
   const toolbar = row(roleBadge(m.role), hint, grow(), choices, star,
-    button(t('按段选择', 'Select a line'), () => pickLine(m, message), 'lines'), detail)
+    button(t('按段选择', 'Select a line'), () => pickLine(m), 'lines'), detail)
   toolbar.classList.add('toolbar')
-  card.append(toolbar, message)
+  toolbar.addEventListener('click', e => { if (e.detail > 1) e.stopPropagation() }, true)
+  toolbar.onkeydown = e => { if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault() }
+  const preview = el('div', 'selection-preview')
+  preview.tabIndex = 0
+  preview.setAttribute('role', 'region')
+  preview.setAttribute('aria-label', t('将保存的选区', 'Selection to save'))
+  card.append(toolbar, preview, message)
   const pair = question(page!.messages, index)
   const savedPair = pair.length ? find(pair) : undefined
   const marks = matched.filter(clip => clip.parts.some(p => p.anchor === m.anchor))
@@ -561,7 +667,8 @@ function showChats() {
     page = undefined
     readError = ''
     draw()
-  } : resetChats, 'back'), el('strong', 'truncate', chat ? titleOf(chat) : bot || t('本机会话', 'Local chats')), grow())
+  } : resetChats, 'back'), el('strong', 'truncate', chat ? titleOf(chat) :
+    (bot && (list?.chats[0]?.group || bot)) || t('本机会话', 'Local chats')), grow())
   head.classList.add('breadcrumb')
   if (!pending) head.append(button(refreshText, () => void browse(bot, locating), 'refresh'))
   main.append(head)
@@ -580,14 +687,23 @@ function showChats() {
   }
   if (page.limited && currentLimit === 100) main.append(small(t('CLI 最多返回最近 100 条记录，部分历史未显示。', 'The CLI only returns the latest 100 entries. Some history is unavailable.')))
   if (page.shortened) main.append(small(t('有内容被截断，已跳过不完整的消息。', 'Incomplete messages were skipped.')))
+  if (page.limited || page.shortened) main.append(small(t('记录不完整，标记仅在本次读取中定位。摘录仍会保留。', 'Partial history. Marks apply to this read only. Saved excerpts are kept.')))
   const messages = page.messages
+  const related = clips.filter(c => c.session === chat!.session)
+  const matched = related.filter(c => belongs(c, chat!.session, messages))
+  if (related.length > matched.length || (locating && !belongs(locating, chat.session, messages))) {
+    main.append(el('p', 'hint unmatched', t('有摘录无法核实范围或版本，已保留在「摘录」，未在这里标记。', 'Some excerpts could not be verified against this page or version. They remain in Saved without marks here.')))
+  }
+  if (selected?.session === chat.session && !messages.some(m => m.anchor === selected!.part.anchor)) {
+    const lost = row(small(t('原选区已失效，请取消后重选。', 'Selection expired. Clear it and select again.')),
+      button(t('取消选区', 'Clear selection'), clearSelection))
+    lost.classList.add('lost-scope')
+    main.append(lost)
+  }
   if (!messages.length) {
     main.append(small(t('这批记录没有可展示的对话文字。', 'No visible chat text in these entries.')))
     return
   }
-  const related = clips.filter(c => c.session === chat!.session)
-  const matched = related.filter(c => belongs(c, chat!.session, messages))
-  if (related.length > matched.length) main.append(small(t('有摘录不在当前范围或版本内，仍可在「摘录」查看。', 'Some excerpts are outside this page or version. Find them in Saved.')))
   main.append(small(t('点颜色标记整条，或先划选文字。', 'Pick a color for a message or select text first.')))
   messages.forEach((m, i) => main.append(messageCard(chat!, m, i, matched)))
 }
@@ -663,7 +779,7 @@ function showSaved() {
   const results = el('section', 'results')
   const count = el('span', 'muted')
   let filtered: Clip[] = []
-  const download = button(exportText, () => offerExport(filtered), 'export', 'outline', true)
+  const download = button(exportText, () => offerExport(filtered, 'filtered'), 'export', 'outline', true)
   const controls = row(searchBox(t('搜索原文、来源或备注', 'Search text, source, notes'), query, text => {
     query = text
     visibleCount = 30
@@ -698,9 +814,9 @@ function showSaved() {
 }
 
 function draw(keep = false) {
+  updateSelection()
   const y = main.scrollTop
   const active = Array.from(document.querySelectorAll('header button, main button')).indexOf(document.activeElement as HTMLButtonElement)
-  selected = undefined
   const brand = row(icon('nib'), el('h1', '', t('对话荧光笔', 'Chat Highlights')), grow(),
     button(pasteText, paste, 'paste'), button(t('使用与隐私', 'Usage & privacy'), info, 'info'))
   brand.classList.add('brand')
@@ -718,6 +834,7 @@ function draw(keep = false) {
   }
   if (view === 'saved') showSaved()
   else showChats()
+  showSelection()
   main.scrollTop = keep ? y : 0
   if (!dialog.open && keep && active >= 0) {
     document.querySelectorAll<HTMLButtonElement>('header button, main button')[active]?.focus({ preventScroll: true })
@@ -725,7 +842,9 @@ function draw(keep = false) {
 }
 
 orca.plugin.on('library.changed', e => {
-  if (!writing && uuid(e?.version)) void reload()
+  if (!uuid(e?.version)) return
+  notifications++
+  if (!writing) void reload()
 })
 main.append(small(t('正在加载摘录…', 'Loading saved excerpts…')))
 void reload()

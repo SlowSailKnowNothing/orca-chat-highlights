@@ -29,6 +29,8 @@ test('local chats only, current bot Home, no preview, no addresses, no duplicate
   const homes = listing(bots, '观星社')
   assert.equal(homes.items.length, 1)
   assert.equal(homes.items[0].chat.home, true)
+  assert.equal(listing(bots, '别名').items[0].chat.group, bots.bot)
+  for (const bot of ['', '--bad', 'file/name', 4]) assert.throws(() => listing({ ...bots, bot }, '别名'), /format/)
   assert(!JSON.stringify(homes).includes('skip'))
   assert.equal(listing({ agents: [], truncated: false }, '').items.length, 0)
   assert.throws(() => listing({}, ''), /format/)
@@ -105,6 +107,8 @@ test('drop tool, hidden, dispatch, instruction and truncated entries, preserve e
   assert.deepEqual(result.messages.map(m => m.text), ['初次提问', code])
   assert(!JSON.stringify(result).includes('secret'))
   assert.deepEqual(question(result.messages, 0), [])
+  const ordinary = ['{"type":"tool_result","content":"synthetic JSON"}', '记录 <function_call> 的返回值']
+  assert.deepEqual(reading(response(ordinary.map(assistant)), target, 20).messages.map(m => m.text), ordinary)
 })
 
 test('wider windows preserve repeated messages in order and never rebind stale marks', () => {
@@ -114,8 +118,13 @@ test('wider windows preserve repeated messages in order and never rebind stale m
   assert(extendsPage(pages[1].messages, pages[2].messages))
   assert.equal(new Set(pages[2].messages.map(m => m.anchor)).size, 62)
   const clip = saved({ parts: [excerpt(pages[0].messages[2])!] })
-  assert(belongs(clip, target.session, pages[2].messages))
+  assert(belongs(clip, target.session, pages[0].messages))
+  assert(!belongs(clip, target.session, pages[2].messages))
   assert(!belongs(clip, 'f'.repeat(64), pages[2].messages))
+  const complete = saved({ parts: [excerpt(pages[2].messages[44])!] })
+  const reopened = reading(response(repeats), target, 100)
+  assert(belongs(complete, target.session, reopened.messages))
+  assert.equal(reopened.messages.findIndex(m => m.anchor === complete.parts[0].anchor), 44)
   const changed = reading(response(repeats.slice(-20)), { ...target, updated: at + 1 }, 20)
   assert(!belongs(clip, target.session, changed.messages))
   const shifted = reading(response([user('新问题'), assistant('新内容')]), target, 20)
@@ -123,6 +132,30 @@ test('wider windows preserve repeated messages in order and never rebind stale m
   assert(!belongs(saved(), target.session, messages.map(m => ({ ...m, text: 'changed' }))))
   const edited = reading(response([user('不同的提问'), ...dialogue.slice(1)]), target, 20)
   assert(!belongs(saved(), target.session, edited.messages))
+})
+
+test('repeated answers, repeated pairs and partial transcripts require the same provable version', () => {
+  const pair = [user('Edit'), assistant('Done.')]
+  const repeated = Array.from({ length: 10 }, () => pair).flat()
+  const first = reading(response(repeated), target, 20)
+  const lastPair = saved({ parts: question(first.messages, 18) })
+  const lastAnswer = saved({ parts: [excerpt(first.messages[19])!] })
+  for (const clip of [lastPair, lastAnswer]) {
+    assert(belongs(clip, target.session, reading(response(repeated), target, 50).messages))
+    assert(!belongs(clip, target.session, reading(response(repeated), { ...target, updated: at + 1 }, 20).messages))
+    assert(!belongs(clip, target.session, reading(response([...repeated, ...pair]), target, 50).messages))
+    assert(!belongs(clip, target.session, reading(response(repeated, id, true), target, 20).messages))
+  }
+  for (const n of [20, 50, 100] as const) {
+    const tail = response(Array(n).fill(assistant('Done.')), id, true)
+    const partial = reading(tail, target, n)
+    const clip = saved({ parts: [excerpt(partial.messages[n - 1])!] })
+    assert(belongs(clip, target.session, partial.messages))
+    assert(!belongs(clip, target.session, reading(tail, target, n).messages))
+  }
+  const truncated = response([{ ...user('Edit'), shortened: true }, assistant('Done.')])
+  const clip = saved({ parts: [excerpt(reading(truncated, target, 20).messages[0])!] })
+  assert(!belongs(clip, target.session, reading(truncated, target, 20).messages))
 })
 
 test('mixed UTF-16 ranges, multiline and repeated text survive overlapping marks', () => {
@@ -172,7 +205,10 @@ test('closed protocol, checked byte limits and no metadata leaks', () => {
   assert(!validClip({ ...c, parts: [{ ...c.parts[0], text: '🌕'.repeat(16000) }] }))
   assert(bytes('🌕'.repeat(16000)) > clipBudget)
   for (const x of [null, [], {}, { op: 'list', bot: '', environment: 'remote' }, { op: 'send' },
-    { op: 'read', ticket: id, limit: 20 }, { op: 'load', page: -1, version: null }]) assert(!validRequest(x))
+    { op: 'read', ticket: id, limit: 20 }, { op: 'load', page: -1, version: null },
+    { op: 'load', page: 1, version: uuid(), fresh: true },
+    { op: 'load', page: 0, version: null, fresh: 'true' }]) assert(!validRequest(x))
+  assert(validRequest({ op: 'load', page: 0, version: null, fresh: true }))
   assert(validReply({ op: 'read', messages, limited: false, shortened: false }))
   assert(!validReply({ op: 'read', messages: [...messages, messages[0]], limited: false, shortened: false }))
   assert(!validReply({ op: 'read', messages, limited: false, shortened: false, metadata: {} }))
@@ -228,7 +264,27 @@ test('failed writes, cancellations and corrupt storage never replace the last go
   const result = await service({ op: 'load', page: 0, version: null }, signal)
   assert(result.op === 'load' && result.clips[0].color === 'mint')
   store.set('clips.v1.broken', {})
+  await assert.rejects(service({ op: 'load', page: 0, version: null, fresh: true }, signal), /storage/)
   await assert.rejects(library(api, () => {})(insert, signal), /storage/)
+})
+test('fresh snapshots read storage again and refuse stale continuation pages', async () => {
+  const a = saved(), b = saved(), c = saved()
+  const store = new Map([['clips.v1.a', [a, b]], ['clips.v1.b', [c]]])
+  const collection = library({
+    keys: async () => [...store.keys()], get: async key => store.get(key) ?? null,
+    set: async () => assert.fail(), delete: async () => assert.fail()
+  }, () => assert.fail())
+  const load = { op: 'load' as const, page: 0, version: null }
+  const old = await collection(load, signal)
+  assert(old.op === 'load' && old.more)
+  store.set('clips.v1.a', [b])
+  const latest = await collection({ ...load, fresh: true }, signal)
+  assert(latest.op === 'load' && latest.more && latest.version !== old.version)
+  assert.deepEqual(latest.clips, [b])
+  await assert.rejects(collection({ ...load, page: 1, version: old.version }, signal), /conflict/)
+  const next = await collection({ ...load, page: 1, version: latest.version }, signal)
+  assert(next.op === 'load' && !next.more)
+  assert.deepEqual(next.clips, [c])
 })
 test('reject orchestration banners, wake pointers, internal prompts and unexpected message fields', () => {
   const omitted = ['──── From: demo (status) ────\nSubject: synthetic', '--- Orchestration Messages (1) ---',

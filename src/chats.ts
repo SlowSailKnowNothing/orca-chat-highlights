@@ -93,7 +93,10 @@ export function listing(data: unknown, bot: string): { items: Ticket[], truncate
   if (!object(data)) throw new Problem('format')
   const rows = bot ? data.chats : data.agents
   if (!Array.isArray(rows) || (!bot && typeof data.truncated !== 'boolean') ||
-    (bot && typeof data.bot !== 'string')) throw new Problem('format')
+    (bot && !validBot(data.bot))) throw new Problem('format')
+  // The input may be an alias. Use the CLI's validated name in the list and source.
+  const botName = bot ? label(data.bot, 70) : ''
+  if (bot && !botName) throw new Problem('format')
   const unique = new Map<string, Ticket>()
   for (const row of rows) {
     if (!object(row) || (row.hostId != null && row.hostId !== 'local')) continue
@@ -106,7 +109,7 @@ export function listing(data: unknown, bot: string): { items: Ticket[], truncate
     const chat: Chat = {
       ticket: randomUUID(), session, updated,
       title: label(row.title, 100),
-      group: bot ? label(bot, 70) : label(row.workspace, 70),
+      group: bot ? botName : label(row.workspace, 70),
       home: !!bot && row.home === true
     }
     unique.set(id, { id, session, updated, chat })
@@ -121,11 +124,8 @@ export function reading(data: unknown, target: Target, limit: Limit): Extract<Re
     typeof data.limited !== 'boolean') throw new Problem('format')
   let shortened = false
   const messages: Message[] = []
-  // CLI v1.4.322 exposes no stable message ids. Bind each visible row to its position
-  // and to the contents of the smallest supported tail window that contains it.
-  // A wider read preserves the previous window. An edited prompt invalidates even
-  // an unchanged answer in the same window. No hidden content enters the digest.
-  let suffix = hash([target.session, target.updated])
+  // CLI v1.4.322 has no message ids. In a rolling tail even all 20/50/100 entries can
+  // repeat after an append. Such marks are valid only within this exact in-memory read.
   const positions: number[] = []
   let size = 0
   let barrier = false
@@ -138,28 +138,26 @@ export function reading(data: unknown, target: Target, limit: Limit): Extract<Re
       if (!object(entry) || entry.kind !== 'tool') barrier = true
       continue
     }
-    positions.push(data.entries.length - offset)
+    positions.push(offset)
     messages.push({ role: entry.role, text: entry.text, barrier, anchor: '' })
     barrier = false
   }
-  let cursor = messages.length
-  for (const edge of limits) {
-    const end = cursor
-    while (cursor > 0 && positions[cursor - 1] <= edge) cursor--
-    const window = messages.slice(cursor, end)
-    suffix = hash([suffix, positions.slice(cursor, end), window.map(m => [m.role, m.text])])
-    window.forEach((m, j) => { m.anchor = hash([suffix, positions[cursor + j]]) })
-  }
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
-    size += bytes(m) + 1
+    size += bytes(m) + 64 + 1
     if (size > 880 * 1024) {
       messages.splice(0, i + 1)
+      positions.splice(0, i + 1)
       if (!messages.length) throw new Problem('size')
       shortened = true
       break
     }
   }
+  // Bind complete reads to the entire visible version and position from its start.
+  // Never include hidden text or derive a persistent identity from a partial page.
+  const version = hash([target.session, target.updated, data.entries.length,
+    data.limited || shortened ? randomUUID() : null, positions, messages])
+  messages.forEach((m, i) => { m.anchor = hash([version, positions[i]]) })
   return { op: 'read', messages, limited: data.limited, shortened }
 }
 

@@ -63,8 +63,11 @@ export function search(clips: Clip[], query: string, color: string, stars: boole
   })
 }
 
-// A growing window is a replacement, never a concatenation. Do not silently shift the viewport.
+// This compares the visible suffix for scroll continuity only. It must never authorize
+// reattaching a clip. A page boundary may have hidden the barrier before its first row.
 export function extendsPage(previous: Message[], next: Message[]): boolean {
-  return next.length >= previous.length && previous.every((m, i) =>
-    next[next.length - previous.length + i].anchor === m.anchor)
+  return next.length >= previous.length && previous.every((m, i) => {
+    const incoming = next[next.length - previous.length + i]
+    return incoming.role === m.role && incoming.text === m.text && (!i || incoming.barrier === m.barrier)
+  })
 }

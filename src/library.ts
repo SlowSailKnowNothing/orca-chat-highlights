@@ -33,6 +33,13 @@ export function library(storage: Pick<StorageApi, 'get' | 'set' | 'keys' | 'dele
   }
   async function apply(action: Exclude<Request, { op: 'list' | 'read' }>, signal: AbortSignal): Promise<Reply> {
     if (signal.aborted) throw new Problem('cancelled')
+    // An explicit export must see the host's latest data even if a panel missed
+    // a notification. Refuse mixed pages if a write changed the snapshot.
+    if (action.op === 'load' && action.fresh) {
+      const latest = await read(signal)
+      if (JSON.stringify(latest) !== JSON.stringify(snapshot)) version = randomUUID()
+      snapshot = latest
+    }
     const buckets = snapshot ??= await read(signal)
     if (action.op === 'load') {
       if (action.page && action.version !== version) throw new Problem('conflict')
@@ -66,14 +73,14 @@ export function library(storage: Pick<StorageApi, 'get' | 'set' | 'keys' | 'dele
     if (signal.aborted) throw new Problem('cancelled')
     if (clips.length) await storage.set(bucket.key, clips)
     else await storage.delete(bucket.key)
-    snapshot = next
+    snapshot = next.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
     version = randomUUID()
     notify(version)
     return { op: action.op }
   }
   return (action: Parameters<typeof apply>[0], signal: AbortSignal) => {
     const task = queue.then(() => apply(action, signal)).catch((e: unknown) => {
-      if (e instanceof Problem) throw e
+      if (e instanceof Problem && e.code !== 'storage') throw e
       snapshot = undefined
       version = randomUUID()
       throw new Problem('storage')

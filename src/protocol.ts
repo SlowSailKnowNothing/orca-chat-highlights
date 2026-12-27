@@ -39,7 +39,7 @@ export type Limit = typeof limits[number]
 export type Request =
   | { op: 'list', bot: string }
   | { op: 'read', ticket: string, limit: Limit }
-  | { op: 'load', page: number, version: string | null }
+  | { op: 'load', page: number, version: string | null, fresh?: true }
   | { op: 'put', clip: Clip, previous: string | null }
   | { op: 'remove', id: string, previous: string }
 export const errors = ['invalid', 'cli', 'unavailable', 'unsupported', 'size', 'expired',
@@ -115,7 +115,8 @@ export function validRequest(x: unknown): x is Request {
   switch (x.op) {
     case 'list': return keys(x, 'op bot') && (x.bot === '' || validBot(x.bot))
     case 'read': return keys(x, 'op ticket limit') && uuid(x.ticket) && limits.some(n => n === x.limit)
-    case 'load': return keys(x, 'op page version') && integer(x.page, 1024) &&
+    case 'load': return (keys(x, 'op page version') ||
+      (keys(x, 'op page version fresh') && x.page === 0 && x.fresh === true)) && integer(x.page, 1024) &&
       (x.page === 0 ? x.version === null : uuid(x.version))
     case 'put': return keys(x, 'op clip previous') && validClip(x.clip) &&
       (x.previous === null || (uuid(x.previous) && x.previous !== x.clip.rev))

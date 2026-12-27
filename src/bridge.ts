@@ -11,11 +11,12 @@ export async function request<R extends Request>(action: R, signal?: AbortSignal
   return result as Extract<Reply, { op: R['op'] }>
 }
 
-export async function collection(): Promise<Clip[]> {
+export async function collection(fresh = false): Promise<Clip[]> {
   const clips: Clip[] = []
   let version: string | null = null
   for (let page = 0; page < 1024; page++) {
-    const chunk: Extract<Reply, { op: 'load' }> = await request({ op: 'load', page, version })
+    const chunk: Extract<Reply, { op: 'load' }> = await request({ op: 'load', page, version,
+      ...(fresh && !page ? { fresh: true as const } : {}) })
     if (version && version !== chunk.version) throw new Problem('conflict')
     version = chunk.version
     clips.push(...chunk.clips)

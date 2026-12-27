@@ -2,6 +2,7 @@
 // The real panel talks to the real worker service. Only the host, disk and CLI are test doubles.
 import { strict as assert } from 'node:assert'
 import { createRequire } from 'node:module'
+import { randomUUID } from 'node:crypto'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { service } from '../src/worker.ts'
 import { dialogue, sample, phrase, title, response, bots, code, user, assistant } from './fixtures.ts'
@@ -9,7 +10,9 @@ const require = createRequire(import.meta.url)
 const ts = require(process.env.TYPESCRIPT || 'typescript')
 const { chromium } = require(process.env.PLAYWRIGHT_CORE || 'playwright-core')
 const shots = '.orca/shots'
+const exportsDir = '.orca/exports'
 await mkdir(shots, { recursive: true })
+await mkdir(exportsDir, { recursive: true })
 
 const browser = await chromium.launch({ channel: 'chrome', args: ['--disable-background-networking', '--disable-gpu', '--window-size=1600,1200'] })
 const errors = []
@@ -20,20 +23,33 @@ try {
   page.setDefaultTimeout(3500)
   const calls = [], files = []
   let failedWrite = false
+  let failedRead = false
+  let onDelete, onWrite, broadcast = false
+  const notices = []
   const store = new Map()
   let mode = 'normal'
   let release
+  let transcript
   const host = {
     storage: {
       get: async key => structuredClone(store.get(key) || null),
-      keys: async () => [...store.keys()],
+      keys: async () => {
+        if (failedRead) throw Error('mock read failure')
+        return [...store.keys()]
+      },
       set: async (key, data) => {
+        if (onWrite) await onWrite()
         if (failedWrite) throw Error('mock failure')
         store.set(key, structuredClone(data))
       },
-      delete: async key => store.delete(key)
+      delete: async key => {
+        if (onDelete) await onDelete()
+        return store.delete(key)
+      }
     },
-    panels: { post: () => {} }
+    panels: { post: (_, event) => {
+      if (broadcast) notices.push(page.evaluate(e => window.reloadCollection(e), event))
+    } }
   }
   const execute = async action => {
     calls.push(action.op)
@@ -41,14 +57,18 @@ try {
     if (action.op === 'list') return action.bot ? bots : mode === 'empty' ? { agents: [], truncated: false } : sample
     if (mode === 'hold') await new Promise(resolve => { release = resolve })
     const long = Array.from({ length: 58 }, (_, i) => i % 2 ? assistant('重复内容') : user('问题 ' + i))
-    const rows = mode === 'long' ? long.concat(dialogue) : dialogue
+    const rows = transcript ?? (mode === 'long' ? long.concat(dialogue) : dialogue)
     return response(rows.slice(-action.limit), action.id, rows.length > action.limit)
   }
   let worker = service(host, execute)
-  await page.exposeFunction('requestWorker', input => worker(input, {
-    signal: new AbortController().signal,
-    panel: { surface: 'panel', id: 'offline', contributionId: 'chat-highlights' }
-  }))
+  const contextFor = id => ({ signal: new AbortController().signal,
+    panel: { surface: 'panel', id, contributionId: 'chat-highlights' } })
+  const otherPanel = action => worker(action, contextFor('offline-b'))
+  await page.exposeFunction('requestWorker', async input => {
+    const result = await worker(input, contextFor('offline-a'))
+    if (broadcast) await Promise.all(notices)
+    return result
+  })
   await page.exposeFunction('saveFile', file => {
     files.push(file)
     return { status: files.length === 1 ? 'cancelled' : 'saved' }
@@ -71,7 +91,9 @@ try {
     const params = new URLSearchParams(location.search)
     window.orca = {
       locale: params.get('lang') ?? 'zh-CN',
-      plugin: { request: (_, input) => window.requestWorker(input), on: () => {} },
+      plugin: { request: (_, input) => window.requestWorker(input), on: (_, notify) => {
+        window.reloadCollection = event => notify(event ?? { version: crypto.randomUUID() })
+      } },
       files: { saveAs: data => window.saveFile(data) }
     }
     let now = new Date('2026-05-18T19:20:00+08:00').getTime()
@@ -296,6 +318,358 @@ try {
   await check(320, 740, 'dark', 'english-320')
   assert.deepEqual(errors, [])
   console.log('PASS · 320/640 px · light/dark · selection, pair, line, star, edit, search, export, cancel, failure, reopen, paging · 5 saved')
+
+  const failures = []
+  const markdown = 'Markdown  ·  .md', html = '彩色 HTML  ·  .html'
+  const viewer = await browser.newPage({ javaScriptEnabled: false })
+  await viewer.route('**/*', route => { errors.push('external export resource'); return route.abort() })
+  async function readBack(name, format) {
+    // Only bytes actually passed by the panel to the mock native save dialog.
+    const file = files.at(-1)
+    const web = format === html
+    const suffix = web ? '.html' : '.md'
+    assert(file.suggestedName.endsWith(suffix))
+    assert.equal(file.mimeType, web ? 'text/html' : 'text/markdown')
+    const path = exportsDir + '/' + name + suffix
+    await writeFile(path, file.data, 'utf8')
+    const data = await readFile(path, 'utf8')
+    assert.equal(data, file.data)
+    if (web) {
+      await viewer.setContent(data)
+      assert.equal(await viewer.locator('script, link, a, img, iframe, object, [src], [href]').count(), 0)
+    }
+    return data
+  }
+  function verify(name, ok) {
+    console.log((ok ? 'PASS' : 'FAIL') + ' · ' + name)
+    if (!ok) failures.push(name)
+  }
+  async function reset(rows) {
+    mode = 'normal'
+    transcript = rows
+    store.clear()
+    worker = service(host, execute)
+    await go()
+    await chatList()
+    await openFirst()
+  }
+  const saved = () => [...store.values()].flat()
+  async function selectPart(i, text) {
+    await msg(i).locator('.message').evaluate((el, text) => {
+      const node = el.firstChild
+      const start = node.data.indexOf(text)
+      getSelection().setBaseAndExtent(node, start, node, start + text.length)
+    }, text)
+    await msg(i).locator('.selection-hint').waitFor()
+  }
+  async function refreshCollection() {
+    const old = await msg(0).elementHandle()
+    await page.evaluate(() => window.reloadCollection())
+    await old.waitForElementState('hidden')
+    await page.locator('article').first().waitFor()
+  }
+  await reset([assistant('不应保存的前文' + phrase + '不应保存的后文')])
+  await selectPart(0, phrase)
+  failedWrite = true
+  await color(0, 'mint')
+  await page.locator('#notice.error').waitFor()
+  assert.equal(saved().length, 0)
+  failedWrite = false
+  await page.evaluate(() => { getSelection().removeAllRanges(); document.activeElement?.blur() })
+  await refreshCollection()
+  const visible = await msg(0).locator('.selection-hint').isVisible()
+  const preview = await msg(0).locator('.selection-preview').allTextContents()
+  if (visible) await page.screenshot({ path: shots + '/retry-320.png' })
+  await color(0, 'mint')
+  await count(1)
+  const retried = saved()[0].parts[0]
+  console.log('Retry · visible scope', visible, 'expected length', phrase.length, 'stored length', retried.text.length)
+  verify('retry after failed selection write, blur and reload keeps exactly the selected text',
+    visible && preview[0] === phrase && retried.text === phrase && retried.start === '不应保存的前文'.length)
+
+  await reset(dialogue)
+  await selectPart(0, '第一次')
+  await refreshCollection()
+  await color(0, 'sky')
+  await count(1)
+  verify('notification between selection and swatch keeps the exact range', saved()[0].parts[0].text === '第一次')
+
+  await reset([assistant('公开的合成摘录')])
+  await msg(0).locator('[aria-label="添加备注或编辑"]').click()
+  const source = page.locator('dialog input'), note = page.locator('dialog textarea')
+  await source.fill('合成旧来源')
+  await note.fill('合成旧备注')
+  await click('保存')
+  await count(1)
+  await click('摘录')
+  for (const format of [markdown, html]) {
+    await page.locator('.saved [aria-label="编辑摘录"]').click()
+    await source.fill('')
+    await note.fill('')
+    await page.locator('dialog [aria-label="导出"]').click()
+    await click(format)
+    await page.getByText('已导出', { exact: true }).waitFor()
+    const doc = await readBack('cleared', format)
+    verify(format + ' excludes cleared note and source without overwriting storage',
+      !doc.includes('合成旧备注') && !doc.includes('合成旧来源') && doc.includes('公开的合成摘录') &&
+      saved()[0].note === '合成旧备注' && saved()[0].source === '合成旧来源')
+    if (await page.locator('dialog').isVisible()) await click('取消')
+  }
+
+  await reset(Array.from({ length: 20 }, () => assistant('完全相同的回复')))
+  await color(19, 'sky')
+  await count(1)
+  await click('返回')
+  transcript.push(assistant('完全相同的回复'))
+  await openFirst()
+  verify('identical reply appended to a full 20-entry tail never inherits a highlight',
+    await page.locator('mark').count() === 0 && saved().length === 1)
+  await click('摘录')
+  await click('看原文')
+  verify('show in chat refuses an ambiguous identical reply', await page.locator('dialog').isVisible())
+
+  const round = name => [user('Edit ' + name), ...Array(19).fill({ kind: 'tool' }), assistant('Done.')]
+  await reset(round('BLUE'))
+  await color(0, 'mint')
+  await count(1)
+  transcript.push(...round('RED'))
+  await click('查看更早记录 · 最近 50 条')
+  await msg(3).waitFor()
+  verify('20 to 50 with 19 tools per turn and stale list refuses a new identical answer',
+    await page.locator('mark').count() === 0 && await page.getByText(/范围或版本/).isVisible())
+  await click('摘录')
+  await click('看原文')
+  verify('ambiguous Done stays in Saved and cannot jump to the new answer',
+    await page.locator('dialog').isVisible() && saved()[0].parts[0].text === 'Done.')
+
+  await reset([assistant('移除内容'), assistant('仅保留此项')])
+  await color(0, 'sky')
+  await count(1)
+  const old = saved()[0]
+  const deleting = Promise.withResolvers(), resume = Promise.withResolvers()
+  onDelete = () => { deleting.resolve(); return resume.promise }
+  broadcast = true
+  const removal = otherPanel({ op: 'remove', id: old.id, previous: old.rev })
+  await deleting.promise
+  await color(1, 'mint')
+  resume.resolve()
+  assert.equal((await removal).op, 'remove')
+  await page.waitForFunction(() => document.querySelector('article:last-of-type mark.mint'))
+  await Promise.all(notices)
+  await click('摘录')
+  const bulk = () => page.locator('main > .row').first().locator('button').last().click()
+  await bulk()
+  await click('Markdown  ·  .md')
+  await page.getByText('已导出', { exact: true }).waitFor()
+  const reconciled = await readBack('latest', markdown)
+  verify('deletion and add notifications before write acknowledgement reconcile both list and export',
+    await page.locator('.saved').count() === 1 && saved().length === 1 &&
+    !reconciled.includes('移除内容') && reconciled.includes('仅保留此项'))
+  broadcast = false
+  onDelete = undefined
+
+  await reset(dialogue)
+  await click('手动摘录')
+  await page.locator('dialog textarea').first().fill('合成草稿')
+  await source.fill('合成草稿来源')
+  failedWrite = failedRead = true
+  await click('保存')
+  await page.getByText('摘录暂不可用', { exact: true }).waitFor()
+  failedWrite = failedRead = false
+  const beforeRetry = await page.evaluate(() => Date.now())
+  await click('保存')
+  await page.locator('dialog').waitFor({ state: 'hidden', timeout: 1500 }).catch(() => {})
+  verify('paste draft retries in place after both write and reload failed',
+    saved()[0]?.parts[0].text === '合成草稿' && saved()[0]?.source === '合成草稿来源')
+  assert.deepEqual(errors, [])
+  assert.deepEqual(failures, [])
+  assert(saved()[0].at > beforeRetry)
+  const initialTime = saved()[0].at
+  await page.locator('.saved [aria-label="编辑摘录"]').click()
+  await note.fill('合成备注')
+  await click('保存')
+  await page.locator('dialog').waitFor({ state: 'hidden' })
+  assert.equal(saved()[0].at, initialTime)
+  await bulk()
+  await click(html)
+  await page.locator('dialog').waitFor({ state: 'hidden' })
+  assert(files.at(-1).data.includes(new Date(initialTime).toISOString()))
+  console.log('PASS · successful submission time survives edits and export')
+
+  await reset([assistant('不导出的相邻消息'), assistant('清空备注的摘录')])
+  await color(0, 'sky')
+  await count(1)
+  await msg(1).locator('[aria-label="添加备注或编辑"]').click()
+  await source.fill('合成旧来源')
+  await note.fill('合成旧备注')
+  await click('保存')
+  await count(2)
+  await click('摘录')
+  await msg(0).locator('[aria-label="编辑摘录"]').click()
+  await source.fill('合成公开来源')
+  await note.fill('')
+  await page.locator('dialog .rose').click()
+  const openDraftExport = () => page.locator('dialog [aria-label="导出"]').click()
+  for (const format of [markdown, html]) {
+    await openDraftExport()
+    await click(format)
+    await page.getByRole('button', { name: format }).waitFor({ state: 'hidden' })
+    const data = await readBack('draft', format)
+    assert(data.includes('合成公开来源') && data.includes('樱花粉') && data.includes('清空备注的摘录'))
+    assert(!/合成旧|相邻消息|<aside>|\*\*备注/.test(data))
+    assert.equal(await source.inputValue(), '合成公开来源')
+    assert.equal(await note.inputValue(), '')
+    assert(saved().some(c => c.note === '合成旧备注' && c.source === '合成旧来源'))
+  }
+  console.log('PASS · draft source, cleared note and pending color in both formats, editor preserved')
+
+  const blocked = async format => {
+    const before = files.length
+    await click(format)
+    await page.locator('dialog .feedback.error').waitFor()
+    assert.equal(files.length, before)
+  }
+  const original = saved().find(c => c.note === '合成旧备注')
+  const update = { ...original, note: '别处更新', rev: randomUUID() }
+  await openDraftExport()
+  assert.equal((await otherPanel({ op: 'put', clip: update, previous: original.rev })).op, 'put')
+  await blocked(html)
+  assert.equal(await source.inputValue(), '合成公开来源')
+  assert.equal(await note.inputValue(), '')
+  await click('取消')
+  await page.getByText('别处更新', { exact: true }).waitFor()
+  await bulk()
+  failedRead = true
+  await blocked(markdown)
+  await page.getByText('摘录暂不可用', { exact: true }).waitFor()
+  failedRead = false
+  await click('关闭')
+  await click('刷新')
+  await page.getByText('摘录暂不可用', { exact: true }).waitFor({ state: 'hidden' })
+  await bulk()
+  const revised = { ...update, color: 'rose', rev: randomUUID() }
+  assert.equal((await otherPanel({ op: 'put', clip: revised, previous: update.rev })).op, 'put')
+  await blocked(html)
+  await click('关闭')
+  await page.locator('.saved .dot.rose').waitFor()
+  await bulk()
+  assert.equal((await otherPanel({ op: 'remove', id: revised.id, previous: revised.rev })).op, 'remove')
+  await blocked(markdown)
+  await click('关闭')
+  await page.waitForFunction(() => document.querySelectorAll('.saved').length === 1)
+  console.log('PASS · stale drafts, read errors, version changes and deletes without notifications block saveAs')
+
+  await reset([assistant('移除内容'), assistant('仅保留此项'), assistant('筛选范围外')])
+  for (const [i, name] of ['sky', 'sky', 'rose'].entries()) {
+    await color(i, name)
+    await count(i + 1)
+  }
+  await click('摘录')
+  await page.locator('.filters .sky').click()
+  await page.locator('input[type=search]').fill('仅保留')
+  await bulk()
+  const added = { ...saved()[1], id: randomUUID(), rev: randomUUID(), session: null,
+    parts: [{ role: 'text', text: '仅保留 · 后来新增', anchor: null, start: 0 }] }
+  assert.equal((await otherPanel({ op: 'put', clip: added, previous: null })).op, 'put')
+  await click(html)
+  await page.locator('dialog').waitFor({ state: 'hidden' })
+  const narrowed = await readBack('latest', html)
+  assert(narrowed.includes('仅保留此项') && !/移除内容|后来新增|筛选范围外/.test(narrowed))
+  assert.equal(await viewer.locator('article').count(), 1)
+  // Simulate a filter update while the format chooser is open.
+  await bulk()
+  await page.locator('input[type=search]').evaluate(el => {
+    el.value = '移除内容'
+    el.dispatchEvent(new Event('input'))
+  })
+  await blocked(markdown)
+  await click('关闭')
+  console.log('PASS · rechecks active filters, excludes newly matching records and all removed content')
+
+  await reset([assistant('前文' + phrase + '后文')])
+  await selectPart(0, phrase)
+  await msg(0).locator('.swatch.mint').dblclick()
+  await count(1)
+  await refreshCollection()
+  assert.equal(saved().length, 1)
+  assert.equal(saved()[0].parts[0].text, phrase)
+  assert.equal(saved()[0].color, 'mint')
+  await reset([assistant('前文' + phrase + '后文')])
+  await selectPart(0, phrase)
+  const writing = Promise.withResolvers(), finish = Promise.withResolvers()
+  onWrite = () => { writing.resolve(); return finish.promise }
+  await msg(0).locator('.swatch.mint').dblclick()
+  await writing.promise
+  await color(0, 'sky')
+  await click('返回')
+  await page.locator('.session').nth(1).click()
+  await msg(0).waitFor()
+  finish.resolve()
+  await count(1)
+  onWrite = undefined
+  assert.equal(saved().length, 1)
+  assert.equal(saved()[0].parts[0].text, phrase)
+  assert.equal(saved()[0].color, 'mint')
+  assert.equal(await page.locator('mark').count(), 0)
+  await click('返回')
+  await openFirst()
+  assert.equal(await msg(0).locator('mark').textContent(), phrase)
+  console.log('PASS · in-flight save, rapid clicks and same-name session switch cannot broaden or redirect the write')
+
+  await reset(round('BLUE'))
+  await selectPart(0, 'Done')
+  transcript.push(...round('RED'))
+  await click('查看更早记录 · 最近 50 条')
+  await page.locator('.lost-scope').waitFor()
+  await color(3, 'mint')
+  await page.locator('#notice.error').waitFor()
+  assert.equal(saved().length, 0)
+  await click('取消选区')
+  await color(3, 'mint')
+  await count(1)
+  assert.equal(saved()[0].parts[0].text, 'Done.')
+  console.log('PASS · uncertain selection after a wider read blocks saving until explicit dismissal')
+
+  await reset(dialogue)
+  await go()
+  await click('Bot 与 Home Chat')
+  await page.locator('dialog input').fill('测试别名')
+  await click('列出会话')
+  await page.locator('.session').first().waitFor()
+  assert.equal(await page.locator('.breadcrumb strong').textContent(), bots.bot)
+  await openFirst()
+  await color(0, 'lemon')
+  await count(1)
+  assert.equal(saved()[0].source, 'Home Chat · ' + bots.bot)
+  console.log('PASS · synthetic bot alias never overrides the validated CLI name')
+
+  const fence = String.fromCharCode(96).repeat(240)
+  const long = code + '\n\n' + fence + '\n' + 'const 星 = "🌙 & <星>";\n'.repeat(1400) + '\n' + fence
+  assert(Buffer.byteLength(long) > 35000 && Buffer.byteLength(long) < 46000)
+  await reset([assistant(long), assistant('相邻未选内容')])
+  await msg(0).locator('[aria-label="添加备注或编辑"]').click()
+  await source.fill('合成示例 · 代码')
+  await note.fill('仅保留所选代码')
+  await page.locator('dialog .mint').click()
+  await click('保存')
+  await count(1)
+  await click('摘录')
+  for (const format of [markdown, html]) {
+    await msg(0).locator('[aria-label="导出"]').click()
+    await click(format)
+    await page.locator('dialog').waitFor({ state: 'hidden' })
+    const data = await readBack('long-code', format)
+    assert(data.includes('合成示例 · 代码') && data.includes('薄荷绿') && data.includes('仅保留所选代码'))
+    assert(!data.includes('相邻未选内容'))
+    if (format === markdown) assert(data.includes(long) && data.includes(fence + String.fromCharCode(96) + 'text'))
+    else {
+      assert.equal(await viewer.locator('article.mint mark').textContent(), long)
+      assert.equal(await viewer.locator('mark').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(185, 241, 215)')
+    }
+  }
+  console.log('PASS · UTF-8 code bytes', Buffer.byteLength(long), '· 240 ticks · both payloads read back · offline HTML text and color')
+  await viewer.close()
+  assert.deepEqual(errors, [])
 } finally {
   if (errors.length) console.error(errors)
   await browser.close()
