@@ -669,6 +669,80 @@ try {
   }
   console.log('PASS · UTF-8 code bytes', Buffer.byteLength(long), '· 240 ticks · both payloads read back · offline HTML text and color')
   await viewer.close()
+
+  // Hold the real worker's storage promise open while a user tries to keep editing.
+  for (const lang of ['zh', 'en']) {
+    const en = lang === 'en'
+    store.clear()
+    worker = service(host, execute)
+    await go(en ? 'lang=en&theme=dark' : '')
+    await page.setViewportSize({ width: 320, height: 710 })
+    await page.locator('.intro').getByRole('button', { name: en ? 'Paste excerpt' : '手动摘录' }).click()
+    const form = page.locator('dialog')
+    const raw = form.locator('textarea').first()
+    const memo = form.locator('textarea').last()
+    const submit = en ? 'Save' : '保存'
+    const bodyText = en ? 'First draft 🌙\n合成样例' : '第一版 🌙\nSynthetic'
+    await raw.fill(bodyText)
+    async function slowSave(editing, fail) {
+      const phase = editing ? 'edit' : 'create'
+      const entered = Promise.withResolvers(), releaseWrite = Promise.withResolvers()
+      let attempts = 0
+      onWrite = () => { attempts++; entered.resolve(); return releaseWrite.promise }
+      const firstSource = phase + ' · 合成来源'
+      const firstNote = en ? 'Draft note · ' + phase : '合成备注 · ' + phase
+      await source.fill(firstSource)
+      await memo.fill(firstNote)
+      await click(submit)
+      await entered.promise
+      const locked = await form.locator('input:enabled, textarea:enabled, button:enabled').count() === 0
+      const busy = await form.locator('.feedback').textContent() === (en ? 'Saving…' : '正在保存…')
+      if (!locked && !fail) {
+        if (!editing) await raw.fill('第二版 · Second draft')
+        await source.fill('第二版来源 · Second source')
+        await memo.fill('第二版备注 · Second note')
+        await click(submit)
+      } else if (locked) {
+        await page.keyboard.press('Escape')
+        assert(await form.isVisible())
+        assert(await form.locator('.feedback').isVisible())
+        assert(await form.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+        if (!editing && !fail) await page.screenshot({ path: shots + '/saving-' + lang + '-320.png' })
+      }
+      failedWrite = failedRead = fail
+      releaseWrite.resolve()
+      if (fail) {
+        await page.getByText(en ? 'Collection unavailable' : '摘录暂不可用', { exact: true }).waitFor()
+        assert.equal(await source.inputValue(), firstSource)
+        assert.equal(await memo.inputValue(), firstNote)
+        if (!editing) assert.equal(await raw.inputValue(), bodyText)
+        assert.equal(await form.locator(':disabled').count(), 0)
+        assert(await form.locator('.feedback.error').isVisible())
+        assert.equal(saved().length, editing ? 1 : 0)
+      } else {
+        await form.waitFor({ state: 'hidden' })
+        assert.equal(saved().length, 1)
+        const item = saved()[0]
+        assert.equal(item.parts[0].text, bodyText)
+        assert.equal(item.source, firstSource)
+        assert.equal(item.note, firstNote)
+        console.log(lang, phase, 'accepted input after submit', !locked, 'closed with first version', true)
+      }
+      verify(lang + ' slow ' + phase + (fail ? ' recovers after write and read failure' : ' commits once'), locked && busy && attempts === 1)
+      failedRead = failedWrite = false
+      onWrite = undefined
+    }
+    await slowSave(false, true)
+    await slowSave(false, false)
+    const created = saved()[0]
+    await msg(0).getByRole('button', { name: en ? 'Edit excerpt' : '编辑摘录' }).click()
+    await slowSave(true, true)
+    assert.deepEqual(saved(), [created])
+    await slowSave(true, false)
+    assert.equal(saved()[0].id, created.id)
+    assert.notEqual(saved()[0].rev, created.rev)
+  }
+  assert.deepEqual(failures, [])
   assert.deepEqual(errors, [])
 } finally {
   if (errors.length) console.error(errors)

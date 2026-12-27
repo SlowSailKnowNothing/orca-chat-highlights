@@ -105,6 +105,23 @@ async function reload() {
   draw(true)
 }
 
+// A successful write closes this editor. Do not accept edits after its snapshot
+// was submitted, or let Escape dismiss the only copy of a draft on failure.
+function lockEditor() {
+  const focus = document.activeElement
+  const controls = dialog.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLButtonElement>(
+    'input:enabled, textarea:enabled, button:enabled')
+  dialog.setAttribute('closedby', 'none')
+  controls.forEach(control => { control.disabled = true })
+  tell(t('正在保存…', 'Saving…'))
+  dialog.querySelector('.feedback')?.scrollIntoView({ block: 'nearest' })
+  return () => {
+    dialog.removeAttribute('closedby')
+    controls.forEach(control => { control.disabled = false })
+    if (dialog.open && focus instanceof HTMLElement && dialog.contains(focus)) focus.focus({ preventScroll: true })
+  }
+}
+
 async function change(action: { op: 'put', clip: Clip, previous: string | null } |
   { op: 'remove', id: string, previous: string }, message: string, onDone?: () => void) {
   if (writing || exporting) {
@@ -119,6 +136,7 @@ async function change(action: { op: 'put', clip: Clip, previous: string | null }
   writing = true
   ++refreshing
   const currentModal = dialog.firstElementChild
+  const unlock = dialog.open && action.op === 'put' ? lockEditor() : undefined
   let failed = false
   try {
     if (!storageReady) {
@@ -142,6 +160,7 @@ async function change(action: { op: 'put', clip: Clip, previous: string | null }
     tell(describe(e), true)
     failed = true
   } finally {
+    unlock?.()
     writing = false
     // This write and other panels' writes can both notify before our reply.
     if (failed || notifications !== synced) void reload()
